@@ -29,21 +29,47 @@ from attacks.image_grid_cnn.dataset_prep import CATEGORY_KEYWORDS
 from attacks.image_grid_cnn.infer import predict_proba
 from attacks.image_grid_cnn.model import build_model
 
-_MODEL_CACHE: dict[str, tuple[torch.nn.Module, list[str]]] = {}
+_MODEL_CACHE: dict[str, tuple[torch.nn.Module, list[str], object, float | None]] = {}
 
 # ver a explicação completa e a calibração em `solve_recaptcha_grid_cnn`.
 RESCUE_FACTOR = 0.3
 
+# Limiar fixo de seleção da variante transfer (probabilidade bem calibrada por
+# conta do peso de classe). Varredura em 242 grids reais held-out (2026-11-28)
+# mostrou exact-match praticamente plano em 0.5-0.8 (19-20%), com pico em 0.70;
+# a heurística de resgate da rede do zero não se aplica a este modelo.
+TRANSFER_SELECT_THRESHOLD = 0.70
 
-def _load_model(checkpoint_path: Path) -> tuple[torch.nn.Module, list[str]]:
-    """Carrega (e cacheia em memória do processo) um checkpoint treinado por `category_models.train`."""
+
+def _load_model(checkpoint_path: Path) -> tuple[torch.nn.Module, list[str], object, float | None]:
+    """Carrega (e cacheia) um checkpoint, montando a arquitetura certa.
+
+    Suporta as duas variantes do projeto: a rede do zero (`arch` ausente ou
+    `"scratch"`, `build_model`, transform 64px/0.5, seleção por resgate) e a
+    transfer-learning (`arch="transfer"`, `build_transfer_model`, transform
+    160px/ImageNet, seleção por limiar fixo). Retorna
+    `(modelo, classes, transform, select_threshold)` — `select_threshold=None`
+    sinaliza "use a heurística de resgate" (rede do zero).
+    """
     key = str(checkpoint_path)
     if key not in _MODEL_CACHE:
         checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-        model = build_model(num_classes=len(checkpoint["classes"]))
+        if checkpoint.get("arch") == "transfer":
+            from attacks.image_grid_cnn.transfer_model import (
+                TRANSFER_TRANSFORM,
+                build_transfer_model,
+            )
+
+            model = build_transfer_model(num_classes=len(checkpoint["classes"]))
+            transform = TRANSFER_TRANSFORM
+            threshold = TRANSFER_SELECT_THRESHOLD
+        else:
+            model = build_model(num_classes=len(checkpoint["classes"]))
+            transform = None  # predict_proba usa o default do zero
+            threshold = None
         model.load_state_dict(checkpoint["state_dict"])
         model.eval()
-        _MODEL_CACHE[key] = (model, checkpoint["classes"])
+        _MODEL_CACHE[key] = (model, checkpoint["classes"], transform, threshold)
     return _MODEL_CACHE[key]
 
 
@@ -55,6 +81,14 @@ def resolve_checkpoint(instruction: str) -> Path | None:
     for keyword, category in CATEGORY_KEYWORDS.items():
         if keyword in lowered:
             checkpoint_path = checkpoint_path_for(category)
+            # Prefere a variante transfer-learning quando treinada (precisão por
+            # célula bem maior que a do zero -- ver transfer_train/monografia);
+            # cai pra rede do zero se só ela existir.
+            transfer_path = checkpoint_path.with_name(
+                checkpoint_path.name.replace("_cnn.pt", "_transfer.pt")
+            )
+            if transfer_path.exists():
+                return transfer_path
             return checkpoint_path if checkpoint_path.exists() else None
     return None
 
@@ -92,7 +126,7 @@ def solve_recaptcha_grid_cnn(
     height, width = image.shape[:2]
     cell_h, cell_w = height // grid_rows, width // grid_cols
 
-    model, classes = _load_model(resolved_checkpoint)
+    model, classes, transform, select_threshold = _load_model(resolved_checkpoint)
     positive_class = next(c for c in classes if not c.startswith("nao_"))
     positive_idx = classes.index(positive_class)
 
@@ -101,7 +135,13 @@ def solve_recaptcha_grid_cnn(
         row, col = divmod(index, grid_cols)
         y, x = row * cell_h, col * cell_w
         crop = image[y : y + cell_h, x : x + cell_w]
-        positive_probs[index] = predict_proba(model, crop)[positive_idx]
+        positive_probs[index] = predict_proba(model, crop, transform=transform)[positive_idx]
+
+    # Variante transfer: probabilidade bem calibrada -> limiar fixo direto, sem
+    # a heurística de resgate (que foi calibrada pra rede do zero e aqui só
+    # adiciona falso-positivo, derrubando o exact-match -- ver sweep 2026-11-28).
+    if select_threshold is not None:
+        return [index for index, prob in positive_probs.items() if prob >= select_threshold]
 
     confident = [prob for prob in positive_probs.values() if prob > 0.5]
     if not confident:

@@ -13,12 +13,17 @@ def predict_proba(
     model: torch.nn.Module,
     image: Image.Image | np.ndarray,
     device: str | None = None,
+    transform=None,
 ) -> list[float]:
     """Classifica uma célula de grid já recortada (PIL.Image ou numpy array RGB) e
     retorna o vetor de probabilidades softmax completo, uma por classe (na ordem
     de `checkpoint["classes"]") -- não só a classe escolhida, pra quem chamar
     poder comparar a confiança de uma classe específica entre células (ver
     `solver.solve_recaptcha_grid_cnn`).
+
+    `transform` permite o pré-processamento da variante transfer-learning
+    (160px/ImageNet); por padrão usa o do projeto (64px/0.5) da rede do zero.
+    O solver escolhe o transform certo a partir do `arch` do checkpoint.
     """
     resolved_device = device or ("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -26,7 +31,8 @@ def predict_proba(
         image = Image.fromarray(image)
     image = image.convert("RGB")
 
-    input_tensor = preprocess_image(image).unsqueeze(0).to(resolved_device)
+    apply_transform = transform or preprocess_image
+    input_tensor = apply_transform(image).unsqueeze(0).to(resolved_device)
 
     model.to(resolved_device)
     model.eval()

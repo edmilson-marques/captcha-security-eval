@@ -29,10 +29,13 @@ def _fake_screenshot(grid_size: int) -> bytes:
 
 
 def _patch_model_and_probs(monkeypatch: pytest.MonkeyPatch, positive_probs: list[float]) -> None:
-    monkeypatch.setattr(solver, "_load_model", lambda path: (object(), CLASSES))
+    # _load_model devolve (modelo, classes, transform, select_threshold).
+    # transform=None e threshold=None -> caminho da rede do zero (resgate),
+    # que é o que estes testes exercitam. predict_proba está mockado.
+    monkeypatch.setattr(solver, "_load_model", lambda path: (object(), CLASSES, None, None))
     calls = iter(positive_probs)
 
-    def fake_predict_proba(model, crop):
+    def fake_predict_proba(model, crop, transform=None):
         p = next(calls)
         return [1 - p, p]
 
@@ -70,3 +73,25 @@ def test_returns_empty_without_any_confident_cell(monkeypatch):
     # o que resgatar (mesmo comportamento de antes da mudança).
     probs = [0.3] * 9
     assert _solve(monkeypatch, probs) == []
+
+
+def test_transfer_arch_uses_fixed_threshold_not_rescue(monkeypatch):
+    # Variante transfer: _load_model devolve select_threshold != None -> seleção
+    # por limiar fixo direto, SEM resgate. Com threshold 0.70, só as células
+    # >= 0.70 entram; a de 0.45 (que o resgate da rede do zero incluiria) NÃO.
+    monkeypatch.setattr(solver, "_load_model", lambda path: (object(), CLASSES, object(), 0.70))
+    calls = iter([0.9, 0.05, 0.05, 0.05, 0.8, 0.05, 0.45, 0.05, 0.05])
+
+    def fake_predict_proba(model, crop, transform=None):
+        p = next(calls)
+        return [1 - p, p]
+
+    monkeypatch.setattr(solver, "predict_proba", fake_predict_proba)
+    result = solver.solve_recaptcha_grid_cnn(
+        screenshot_png=_fake_screenshot(3),
+        instruction="Selecione todos os quadrados com carro",
+        grid_rows=3,
+        grid_cols=3,
+        checkpoint_path=FAKE_CHECKPOINT,
+    )
+    assert result == [0, 4]  # 0.45 fica de fora; sem resgate

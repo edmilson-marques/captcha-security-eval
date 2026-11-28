@@ -33,7 +33,7 @@ import time
 
 import cv2
 import numpy as np
-from selenium.common.exceptions import TimeoutException
+from selenium.common.exceptions import TimeoutException, WebDriverException
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.wait import WebDriverWait
@@ -79,6 +79,27 @@ ICON_OUTLIER_BURST_INTERVAL_SECONDS = 0.5
 
 RECAPTCHA_DEMO_URL = "https://www.google.com/recaptcha/api2/demo"
 HCAPTCHA_DEMO_URL = "https://accounts.hcaptcha.com/demo"
+
+
+def _exit_ip(driver) -> str | None:
+    """IP de saída real desta sessão de browser, p/ auditar a reputação por IP.
+
+    Faz um `fetch` leve (~1 KB) a api.ipify.org de dentro da página já
+    carregada — como as conexões ao alvo seguem vivas, o forwarder mantém a
+    mesma sticky session e o IP retornado é o mesmo que o alvo enxergou. Sem
+    proxy, é o IP direto da máquina. Nunca levanta: um erro de rede não pode
+    derrubar a tentativa, só vira `None`.
+    """
+    try:
+        driver.set_script_timeout(15)
+        return driver.execute_async_script(
+            "const cb=arguments[arguments.length-1];"
+            "fetch('https://api.ipify.org?format=json').then(r=>r.json())"
+            ".then(j=>cb(j.ip)).catch(()=>cb(null));"
+        )
+    except WebDriverException:
+        return None
+
 
 # Sitekeys de teste oficiais da Cloudflare (developers.cloudflare.com/turnstile/
 # troubleshooting/testing/) — ver config/targets.yaml e harness/turnstile_test_server.py
@@ -153,11 +174,27 @@ def _infer_canvas_criterion_type(prompt: str) -> str | None:
     podem incluir uma fração pequena e não quantificada de tentativas que
     eram, na real, esse outro tipo -- não dá pra separar
     retroativamente sem reprocessar os `.jsonl` brutos.
+
+    **Segunda correção, 2026-11-27**: o gatilho largo `"grupo"` tinha o
+    mesmo defeito de `"padrão"` — como era testado antes de `"diferente"`,
+    um prompt do tipo "clique no ícone que é diferente do grupo" voltava
+    `"digit_membership"`. Removido; sobra `"pertence"`, que cobre o prompt
+    real observado ("Clique no número que pertence a este grupo: 789").
+    Checagem nos 3.285 registros de `data/results/`: nenhum dos 17 prompts
+    distintos já observados combinava `"grupo"` com `"diferente"`/`"quebra"`,
+    então **nenhum número histórico foi afetado** — era um bug latente, não
+    retroativo. Os 17 prompts estão fixados em
+    `tests/test_canvas_criterion_router.py`.
+
+    Limite aceito: uma redação futura que cite o grupo sem a palavra
+    "pertence" (ex. "clique no número deste grupo") cai em `None` e usa o
+    prompt genérico. É a falha segura — melhor que rotear para o solver
+    errado e contaminar a taxa de sucesso por tipo.
     """
     lowered = prompt.lower()
     if "laç" in lowered or "loop" in lowered:
         return "closed_loop"
-    if "pertence" in lowered or "grupo" in lowered:
+    if "pertence" in lowered:
         return "digit_membership"
     if "idêntic" in lowered or "identic" in lowered:
         # 8º tipo, achado no lote real de 100 tentativas de 2026-11-04
@@ -261,6 +298,7 @@ def recaptcha_baseline_attempt(demo_url: str = RECAPTCHA_DEMO_URL, headless: boo
     try:
         wait = WebDriverWait(driver, 15)
         driver.get(demo_url)
+        exit_ip = _exit_ip(driver)
 
         anchor_iframe = wait.until(
             EC.presence_of_element_located((By.CSS_SELECTOR, RECAPTCHA_ANCHOR_IFRAME_SELECTOR))
@@ -283,7 +321,10 @@ def recaptcha_baseline_attempt(demo_url: str = RECAPTCHA_DEMO_URL, headless: boo
                 == "true"
             )
             driver.switch_to.default_content()
-            return {"outcome": "success" if passed else "challenge_not_presented"}
+            return {
+                "outcome": "success" if passed else "challenge_not_presented",
+                "extra": {"exit_ip": exit_ip},
+            }
 
         driver.switch_to.frame(challenge_iframe)
         wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "table")))
@@ -311,13 +352,13 @@ def recaptcha_baseline_attempt(demo_url: str = RECAPTCHA_DEMO_URL, headless: boo
             technique="baseline_no_select",
             screenshot_png=grid_screenshot,
             outcome="success" if succeeded else "failure",
-            extra={"instruction": instruction, "grid_size": grid_size},
+            extra={"instruction": instruction, "grid_size": grid_size, "exit_ip": exit_ip},
         )
 
         return {
             "outcome": "success" if succeeded else "failure",
             "sub_challenges": 1,
-            "extra": {"instruction": instruction},
+            "extra": {"instruction": instruction, "exit_ip": exit_ip},
         }
     finally:
         driver.quit()

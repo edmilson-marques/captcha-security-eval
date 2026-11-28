@@ -1,6 +1,10 @@
 # Harness (Atividade 1)
 selenium>=4.25
 webdriver-manager>=4.0
+# Camoufox: fork do Firefox com anti-detecção no nível do binário C++, usado
+# desde 2026-11-27 no lugar do Chrome (ver docstring de harness/browser.py).
+# Exige baixar o browser uma vez: `python -m camoufox fetch` (~800 MB).
+camoufox[geoip]>=0.4
 Pillow>=10.4
 PyYAML>=6.0
 
