@@ -43,3 +43,4 @@ data/external/
 
 # Relatórios exportados (gerados a partir do doc em Claude Docs, não fonte)
 /*.pdf
+scratchpad/
