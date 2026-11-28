@@ -1182,6 +1182,7 @@ def hcaptcha_llm_vision_attempt(
     try:
         wait = WebDriverWait(driver, 15)
         driver.get(demo_url)
+        exit_ip = _exit_ip(driver)
 
         checkbox_iframe = wait.until(
             EC.presence_of_element_located((By.CSS_SELECTOR, HCAPTCHA_CHECKBOX_IFRAME_SELECTOR))
@@ -1204,14 +1205,17 @@ def hcaptcha_llm_vision_attempt(
                 == "true"
             )
             driver.switch_to.default_content()
-            return {"outcome": "success" if passed else "challenge_not_presented"}
+            return {
+                "outcome": "success" if passed else "challenge_not_presented",
+                "extra": {"exit_ip": exit_ip},
+            }
 
         driver.switch_to.frame(challenge_iframe)
         wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, ".challenge-container")))
         prompt = driver.find_element(By.CSS_SELECTOR, ".prompt-text").text
 
         tasks = driver.find_elements(By.CSS_SELECTOR, ".task")
-        extra: dict = {"prompt": prompt}
+        extra: dict = {"prompt": prompt, "exit_ip": exit_ip}
         rounds_used = 1
 
         if tasks:
