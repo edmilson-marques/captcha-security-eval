@@ -28,7 +28,6 @@ canvas usam clique/arrasto humanizado via `harness/humanized_actions.py`).
 
 from __future__ import annotations
 
-import base64
 import time
 
 import cv2
@@ -110,36 +109,26 @@ TURNSTILE_SITEKEY_FORCE_INTERACTIVE = "3x00000000000000000000FF"
 
 
 def _canvas_native_screenshot(driver, canvas) -> tuple[bytes, float]:
-    """Captura o bitmap NATIVO do `<canvas>` (`toDataURL`), não o render CSS downscaled.
+    """Captura o `<canvas>` do desafio via screenshot do elemento (compositor).
 
-    `canvas.screenshot_as_png` (usado pelo fluxo de arrastar-e-encaixar, que
-    já funciona bem e não foi mexido) captura o canvas no tamanho CSS exibido
-    (ex. 500x470) — mas o canvas pode ter uma resolução interna maior (ex.
-    1000x940, um fator de 2x), e a diferença de nitidez é visível. Validado
-    ao vivo em 2026-11-01 (sem `SecurityError` — o canvas não é "tainted" por
-    conteúdo cross-origin): a versão nativa deixa bordas de ícones/curvas bem
-    mais definidas, mais fácil de distinguir diferença sutil ou se um traço
-    fecha ou não.
+    Retorna `(bytes_png, escala)`, onde `escala = largura_capturada / largura_css`.
+    As coordenadas que o modelo devolve vêm no espaço da imagem capturada; é
+    preciso dividir por `escala` antes de usar com `harness.humanized_actions`
+    (que trabalha em coordenada CSS, a mesma de `canvas.size`).
 
-    Retorna `(bytes_png, escala)`, onde `escala = largura_nativa / largura_css`
-    — **as coordenadas que o modelo devolve vêm no espaço nativo**; é preciso
-    dividir por `escala` antes de usar com `harness.humanized_actions`
-    (que trabalha em coordenada CSS, a mesma de `canvas.size`). Gotcha
-    descoberto na validação: esquecer essa conversão faz todo clique sair
-    fora do alvo.
-
-    Limitação conhecida, aceita por ora (evitar overengineering): a barra de
-    cabeçalho do desafio não é desenhada no canvas (é DOM separado), então a
-    região correspondente vem preta no bitmap nativo — não teve impacto
-    funcional na validação manual, já que o texto da instrução já é passado
-    separado ao modelo via `instruction`.
+    Nota: usava-se `canvas.toDataURL()` (bitmap nativo 2x) até 2026-11, mas o
+    canvas do desafio é WebGL sem `preserveDrawingBuffer`, e ler seus pixels
+    (toDataURL/getImageData) depois que o compositor rodou devolve conteúdo
+    indefinido pela spec do WebGL -- na prática a linha 0 replicada para baixo,
+    ou seja, listras verticais (`std(axis=0)==0`). Reproduzido em
+    Firefox/Camoufox e Chrome; não é anti-fingerprinting. `screenshot_as_png`
+    vai pelo compositor (pixels visíveis), imune a isso -- mesmo caminho da
+    grade do reCAPTCHA e do arrastar-e-encaixar, que capturam corretamente.
     """
-    native_width = int(canvas.get_attribute("width"))
-    css_width = canvas.size["width"]
-    scale = native_width / css_width
-    data_url = driver.execute_script("return arguments[0].toDataURL('image/png');", canvas)
-    _, encoded = data_url.split(",", 1)
-    return base64.b64decode(encoded), scale
+    png = canvas.screenshot_as_png
+    shot_width = cv2.imdecode(np.frombuffer(png, dtype=np.uint8), cv2.IMREAD_COLOR).shape[1]
+    scale = shot_width / canvas.size["width"]
+    return png, scale
 
 
 def _infer_canvas_criterion_type(prompt: str) -> str | None:
